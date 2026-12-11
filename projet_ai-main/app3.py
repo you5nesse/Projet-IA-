@@ -1,10 +1,14 @@
 import base64
+import json
 from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 import joblib
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
 # ============================================================
@@ -207,6 +211,58 @@ def numeric_series(column):
     return pd.to_numeric(df[column], errors="coerce").dropna()
 
 
+# --------------------------- PLANNER : MÉTÉO ET BILAN HYDRIQUE ---------------------------
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_forecast(lat, lon):
+    """Prévisions quotidiennes Open-Meteo sur 7 jours (sans clé API)."""
+    params = {
+        "latitude": lat, "longitude": lon, "forecast_days": 7, "timezone": "auto",
+        "daily": "temperature_2m_max,precipitation_sum,precipitation_probability_max,relative_humidity_2m_mean",
+    }
+    with urlopen("https://api.open-meteo.com/v1/forecast?" + urlencode(params), timeout=10) as r:
+        d = json.load(r)["daily"]
+    return pd.DataFrame({
+        "Date": pd.to_datetime(d["time"]),
+        "Température max (°C)": d["temperature_2m_max"],
+        "Pluie (mm)": d["precipitation_sum"],
+        "Probabilité pluie (%)": d["precipitation_probability_max"],
+        "Humidité air (%)": d["relative_humidity_2m_mean"],
+    })
+
+
+def simulate_plan(weather, soil, dry, wet, et_coef, rain_gain, irrigation_gain):
+    """Bilan hydrique simplifié : sol(j+1) = sol(j) - évaporation + pluie + irrigation."""
+    days = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"]
+    rows = []
+    for _, w in weather.iterrows():
+        temp, rain = float(w["Température max (°C)"]), float(w["Pluie (mm)"])
+        prob, air = float(w["Probabilité pluie (%)"]), float(w["Humidité air (%)"])
+        loss = et_coef * max(temp - 5, 0) * (1 - min(max(air, 0), 100) / 200)
+        gain = rain * rain_gain
+        start, added, slot = soil, 0.0, "—"
+        state = "Sec" if start < dry else ("Humide" if start >= wet else "Normal")
+        rain_likely = rain >= 5 and prob >= 50
+        projected = start - loss + (gain if rain_likely else 0)
+        if start >= wet:
+            action, why = "Reporter", f"Sol humide ({start:.0f} %), au-dessus du seuil de {wet} %."
+        elif rain_likely and start - loss < dry:
+            action, why = "Reporter", f"Pluie probable ({rain:.1f} mm, {prob:.0f} %) : réévaluer après la pluie."
+        elif projected < dry:
+            action, added, slot = "Irrigation proposée", irrigation_gain, "05:30 – 07:00"
+            why = f"Sans apport, le sol descendrait à environ {max(projected, 0):.0f} % (seuil sec : {dry} %)."
+        else:
+            action, why = "Surveillance", f"Sol estimé à {projected:.0f} % en fin de journée sans apport."
+        soil = float(np.clip(start - loss + gain + added, 0, 100))
+        rows.append({
+            "Jour": f"{days[w['Date'].weekday()]} {w['Date']:%d/%m}",
+            "Temp. max (°C)": round(temp, 1), "Pluie (mm)": round(rain, 1),
+            "Proba. pluie (%)": round(prob), "Humidité air (%)": round(air),
+            "Sol début (%)": round(start, 1), "État estimé": state, "Action": action,
+            "Créneau": slot, "Sol fin (%)": round(soil, 1), "Explication": why,
+        })
+    return pd.DataFrame(rows)
+
+
 # Valeurs météo par défaut issues de la dernière mesure du dataset
 default_temp = float(numeric_series("temp").iloc[-1]) if len(numeric_series("temp")) else 24.0
 default_hum = float(numeric_series("hum").iloc[-1]) if len(numeric_series("hum")) else 45.0
@@ -232,6 +288,7 @@ with st.sidebar:
             "📡 Capteurs & historique",
             "🤖 Intelligence artificielle",
             "💧 Gestion de l'eau",
+            "🗓️ Smart Irrigation Planner",
         ],
         label_visibility="visible",
     )
@@ -511,6 +568,140 @@ elif page == "💧 Gestion de l'eau":
         summary = temp_df.groupby("WateringStatus", dropna=False)["totalLitres"].mean().reset_index()
         fig = px.bar(summary, x="WateringStatus", y="totalLitres", title="Volume moyen par état d’irrigation", template="plotly_white")
         st.plotly_chart(fig, use_container_width=True)
+
+
+# --------------------------- PAGE 5: IRRIGATION PLANNER ---------------------------
+elif page == "🗓️ Smart Irrigation Planner":
+    st.markdown('<div class="section-title">Planificateur intelligent d’irrigation</div>', unsafe_allow_html=True)
+    st.write("Analyse des mesures historiques de votre dataset, avec une proposition de créneau. Ce prototype ne commande pas de pompe.")
+
+    required = ["temp", "hum", "moistureLevel", "pres"]
+    planner_df, planner_source = df.copy(), data_filename or "dataset principal"
+    for cand in [ROOT / "feature_engineered.csv", DATA_DIR / "feature_engineered.csv"]:
+        if cand.exists():
+            try:
+                planner_df = pd.read_csv(cand, usecols=lambda c: c in required + ["datetime"])
+                planner_source = cand.name
+            except Exception as exc:
+                st.warning(f"Chargement de feature_engineered.csv impossible : {exc}. Utilisation du dataset déjà chargé.")
+            break
+
+    missing_cols = [c for c in required if c not in planner_df.columns]
+    if missing_cols:
+        st.error(f"Colonnes nécessaires absentes du dataset : {missing_cols}")
+    else:
+        sensor_df = planner_df.copy()
+        if "datetime" in sensor_df.columns:
+            sensor_df["datetime"] = pd.to_datetime(sensor_df["datetime"], errors="coerce", utc=True)
+        for col in required:
+            sensor_df[col] = pd.to_numeric(sensor_df[col], errors="coerce")
+        sensor_df = sensor_df.dropna(subset=required)
+        if sensor_df.empty:
+            st.warning("Aucune ligne valide pour les variables des capteurs.")
+        else:
+            if "datetime" in sensor_df.columns:
+                sensor_df = sensor_df.sort_values("datetime")
+            latest = sensor_df.iloc[-1]
+            st.caption(f"Source utilisée : {planner_source} • dernière observation disponible du fichier")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("🌡️ Température", f"{latest['temp']:.1f} °C")
+            m2.metric("💧 Humidité air", f"{latest['hum']:.1f} %")
+            m3.metric("🌱 Humidité sol", f"{latest['moistureLevel']:.1f}")
+            m4.metric("🧭 Pression", f"{latest['pres']:.1f} hPa")
+
+            st.markdown("### Variation des capteurs dans les données historiques")
+            chart_df = sensor_df.tail(5000)
+            if "datetime" in chart_df.columns and chart_df["datetime"].notna().any():
+                st.line_chart(chart_df.set_index("datetime")[["temp", "moistureLevel"]])
+            else:
+                st.line_chart(chart_df[["temp", "moistureLevel"]])
+            st.caption("Graphique des observations enregistrées dans le dataset — pas une prévision météo.")
+
+            st.markdown("### Paramètres pour la planification")
+            st.caption("Seuils utilisés pour classer le sol et décider de l’irrigation.")
+            x, y = st.columns(2)
+            with x:
+                soil_threshold = st.slider(
+                    "Seuil de sol sec (valeur indicative)", 0, 100, 30,
+                    help="Seuil provisoire à adapter au type de sol, à la culture et à l'échelle du capteur.")
+            with y:
+                wet_threshold = st.slider(
+                    "Seuil de sol humide (valeur indicative)", 0, 100, 60,
+                    help="Au-dessus de ce seuil, le prototype ne propose pas d'irrigation.")
+            if wet_threshold <= soil_threshold:
+                st.error("Le seuil humide doit être supérieur au seuil sec.")
+                st.stop()
+
+            st.markdown("### Modèle d'évolution du sol (à calibrer)")
+            p1, p2, p3, p4 = st.columns(4)
+            with p1:
+                soil_value = st.number_input("Humidité actuelle du sol (%)", 0.0, 100.0,
+                                             float(np.clip(latest["moistureLevel"], 0, 100)), 1.0)
+            with p2:
+                et_coef = st.slider("Perte par °C au-dessus de 5 °C", 0.05, 1.00, 0.35, 0.05)
+            with p3:
+                rain_gain = st.slider("Gain par mm de pluie", 0.2, 3.0, 1.0, 0.1)
+            with p4:
+                irrigation_gain = st.slider("Gain par irrigation (points)", 5, 50, 20)
+
+            st.markdown("### Prévisions météo sur 7 jours")
+            cities = {"Casablanca": (33.57, -7.59), "Rabat": (34.02, -6.84), "Marrakech": (31.63, -7.99),
+                      "Fès": (34.03, -5.00), "Meknès": (33.89, -5.55), "Agadir": (30.43, -9.60),
+                      "Tanger": (35.77, -5.80), "Oujda": (34.68, -1.91), "Béni Mellal": (32.34, -6.35),
+                      "Autre (coordonnées)": None}
+            city = st.selectbox("Localisation de la parcelle", list(cities))
+            if cities[city] is None:
+                g1, g2 = st.columns(2)
+                lat = g1.number_input("Latitude", -90.0, 90.0, 33.57, format="%.4f")
+                lon = g2.number_input("Longitude", -180.0, 180.0, -7.59, format="%.4f")
+            else:
+                lat, lon = cities[city]
+            try:
+                weather = fetch_forecast(lat, lon).dropna()
+                if weather.empty:
+                    raise ValueError("réponse vide")
+                st.success("Prévisions Open-Meteo chargées.")
+            except Exception as exc:
+                st.warning(f"Open-Meteo indisponible ({exc}). Saisis les prévisions dans le tableau ci-dessous : les valeurs affichées sont des valeurs par défaut, pas des prévisions.")
+                manual = pd.DataFrame({
+                    "Date": pd.date_range(pd.Timestamp.today().normalize(), periods=7),
+                    "Température max (°C)": float(latest["temp"]), "Pluie (mm)": 0.0,
+                    "Probabilité pluie (%)": 0.0, "Humidité air (%)": float(latest["hum"]),
+                })
+                weather = st.data_editor(manual, disabled=["Date"], hide_index=True, use_container_width=True).dropna()
+
+            plan_df = simulate_plan(weather, soil_value, soil_threshold, wet_threshold, et_coef, rain_gain, irrigation_gain)
+
+            st.markdown("### Calendrier intelligent sur 7 jours")
+            k1, k2, k3 = st.columns(3)
+            with k1:
+                metric_card("Irrigations proposées", int((plan_df["Action"] == "Irrigation proposée").sum()), "Sur la période")
+            with k2:
+                metric_card("Pluie prévue", f"{plan_df['Pluie (mm)'].sum():.1f} mm", "Cumul")
+            with k3:
+                metric_card("Sol estimé en fin de période", f"{plan_df['Sol fin (%)'].iloc[-1]:.0f} %", "Estimation")
+
+            icons = {"Irrigation proposée": "💧", "Reporter": "⏸️", "Surveillance": "👁️"}
+            css = {"Irrigation proposée": "status-warn", "Reporter": "status-good", "Surveillance": "status-good"}
+            for _, r in plan_df.iterrows():
+                st.markdown(f'<div class="{css[r["Action"]]}" style="margin-bottom:8px">{icons[r["Action"]]} {r["Jour"]} — {r["Action"]} '
+                            f'<span style="font-weight:500">• {r["Explication"]}</span></div>', unsafe_allow_html=True)
+
+            fig = go.Figure(go.Scatter(x=plan_df["Jour"], y=plan_df["Sol fin (%)"], mode="lines+markers",
+                                       line=dict(color="#17634b", width=3)))
+            fig.add_hline(y=soil_threshold, line_dash="dash", line_color="#c2410c", annotation_text="Seuil sec")
+            fig.add_hline(y=wet_threshold, line_dash="dash", line_color="#0369a1", annotation_text="Seuil humide")
+            fig.update_layout(title="Évolution estimée de l'humidité du sol", template="plotly_white", height=360,
+                              paper_bgcolor="white", plot_bgcolor="white", font_color="#18352b")
+            fig.update_yaxes(range=[0, 100], fixedrange=True, title="Humidité du sol (%)")
+            fig.update_xaxes(fixedrange=True)
+            st.plotly_chart(fig, use_container_width=True, theme=None)
+
+            st.dataframe(plan_df, use_container_width=True, hide_index=True)
+            st.download_button("⬇ Télécharger le planning CSV", plan_df.to_csv(index=False).encode("utf-8-sig"),
+                               "smart_irrigation_planning_7_days.csv", "text/csv")
+            st.info("Estimation par un bilan hydrique simplifié, non calibré. Chaque irrigation proposée est supposée réalisée pour calculer le jour suivant. "
+                    "Ajuste les coefficients et les seuils avec des mesures réelles. Aucune pompe n'est commandée.")
 
 
 st.divider()
