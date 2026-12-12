@@ -1,0 +1,24 @@
+{
+    "target": "totalLitres",
+    "best_model": "Random Forest",
+    "features": [
+        "messageType",
+        "temp",
+        "hum",
+        "moistureLevel",
+        "WateringStatus",
+        "pres",
+        "waterFlow",
+        "cummulatedLetters",
+        "target"
+    ],
+    "metrics": {
+        "Model": "Random Forest",
+        "MAE": 0.003586197684236281,
+        "MSE": 0.008969945788490839,
+        "RMSE": 0.09470979774284621,
+        "R2": 0.9958899908865161
+    },
+    "train_rows": 1250212,
+    "test_rows": 312553
+}
